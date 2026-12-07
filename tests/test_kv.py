@@ -70,7 +70,7 @@ def test_ttl(tmp_path):
 def test_range(tmp_path):
     s = make(tmp_path)
     s.execute("MSET a 1 b 2 c 3 d 4")
-    assert s.execute("RANGE b c") == ["b", "c"]
+    assert s.execute("RANGE b c") == ["b", "c", "END"]
 
 
 def test_transaction_abort(tmp_path):
@@ -132,3 +132,14 @@ def test_flushdb(tmp_path):
     s.execute("SET a 1")
     s.execute("FLUSHDB")
     assert s.execute("EXISTS a") == "0"
+
+
+def test_list_pop(tmp_path):
+    s = make(tmp_path)
+    s.execute("RPUSH l a")
+    s.execute("RPUSH l b")
+    s.execute("RPUSH l c")
+    assert s.execute("LPOP l") == "a"
+    assert s.execute("RPOP l") == "c"
+    assert s.execute("LRANGE l 0 -1") == ["b"]
+    assert s.execute("LPOP missing") == NIL

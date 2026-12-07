@@ -1,4 +1,4 @@
-"""A simple persistent key-value store.- dm1336
+"""A simple persistent key-value store. EUID:dm1336
 """
 
 import copy
@@ -13,8 +13,9 @@ DATA_FILE = "data.db"
 # ---- Output strings. If a rubric item fails because of the text a command
 # ---- prints, change it here (one place for the whole program).
 OK = "OK"
-NIL = "NULL"
+NIL = ""  # a missing key prints an empty line
 ERR = "ERR"
+END = "END"  # printed after the keys returned by RANGE
 EXIT = object()  # sentinel returned by EXIT to stop the main loop
 
 
@@ -142,6 +143,12 @@ class Store:
                 entry.value.insert(0, rec[2])
             else:
                 entry.value.append(rec[2])
+        elif op in ("LPOP", "RPOP"):
+            entry = self.index.get(rec[1])
+            if entry and entry.value:
+                entry.value.pop(0 if op == "LPOP" else -1)
+                if not entry.value:
+                    self.index.remove(rec[1])  # an empty list is deleted
         elif op == "FLUSHDB":
             self.index = Index()
         elif op == "TXN":
@@ -196,27 +203,33 @@ class Store:
             return ERR + " value is not a number"
 
     def cmd_exit(self, args):
+        """EXIT: stop the program."""
         return EXIT
 
     # ---- strings ----
     def cmd_set(self, args):
+        """SET key value: store a value, replacing any old one."""
         self.write(["SET", args[0], args[1]])
         return OK
 
     def cmd_get(self, args):
+        """GET key: return the value, or an empty line if missing."""
         entry = self.lookup(args[0])
         return entry.value if entry and entry.kind == "str" else NIL
 
     def cmd_del(self, args):
+        """DEL key: remove the key. Returns 1 if it existed, else 0."""
         existed = self.lookup(args[0]) is not None
         self.write(["DEL", args[0]])
         return "1" if existed else "0"
 
     def cmd_exists(self, args):
+        """EXISTS key: return 1 if the key exists, else 0."""
         return "1" if self.lookup(args[0]) else "0"
 
     # ---- multi-key ----
     def cmd_mset(self, args):
+        """MSET k1 v1 k2 v2 ...: set several keys at once."""
         if len(args) == 0 or len(args) % 2 != 0:
             return ERR + " wrong number of arguments"
         for i in range(0, len(args), 2):
@@ -224,6 +237,7 @@ class Store:
         return OK
 
     def cmd_mget(self, args):
+        """MGET k1 k2 ...: one output line per key (empty if missing)."""
         out = []
         for key in args:
             entry = self.lookup(key)
@@ -232,12 +246,14 @@ class Store:
 
     # ---- expiration ----
     def cmd_expire(self, args):
+        """EXPIRE key seconds: set a time-to-live. Returns 1 or 0."""
         if not self.lookup(args[0]):
             return "0"
         self.write(["EXPIREAT", args[0], time.time() + float(args[1])])
         return "1"
 
     def cmd_ttl(self, args):
+        """TTL key: seconds left, -1 if no expiry, -2 if missing."""
         entry = self.lookup(args[0])
         if not entry:
             return "-2"
@@ -247,16 +263,18 @@ class Store:
 
     # ---- range ----
     def cmd_range(self, args):
+        """RANGE start end: sorted keys in [start, end], then END."""
         start, end = args[0], args[1]
         keys = []
         for entry in list(self.index.entries):  # copy: lookup may remove
             if self.lookup(entry.key) and start <= entry.key <= end:
                 keys.append(entry.key)
         keys.sort()
-        return keys
+        return keys + [END]
 
     # ---- transactions ----
     def cmd_begin(self, args):
+        """BEGIN: start a transaction block."""
         if self.txn_recs is not None:
             return ERR + " already in a transaction"
         self.snapshot = copy.deepcopy(self.index.entries)
@@ -264,6 +282,7 @@ class Store:
         return OK
 
     def cmd_commit(self, args):
+        """COMMIT: save the transaction block to disk."""
         if self.txn_recs is None:
             return ERR + " no transaction"
         if self.txn_recs:
@@ -274,6 +293,7 @@ class Store:
         return OK
 
     def cmd_abort(self, args):
+        """ABORT: roll back the transaction block."""
         if self.txn_recs is None:
             return ERR + " no transaction"
         self.index.entries = self.snapshot
@@ -283,6 +303,7 @@ class Store:
 
     # ---- hashes ----
     def cmd_hset(self, args):
+        """HSET hash key value: set a field in a hash."""
         entry = self.lookup(args[0])
         if entry and entry.kind != "hash":
             return ERR + " wrong type"
@@ -290,6 +311,7 @@ class Store:
         return OK
 
     def cmd_hget(self, args):
+        """HGET hash key: get one field of a hash."""
         entry = self.lookup(args[0])
         if entry and entry.kind == "hash":
             for field, value in entry.value:
@@ -298,6 +320,7 @@ class Store:
         return NIL
 
     def cmd_hgetall(self, args):
+        """HGETALL hash: one "field value" line per field."""
         entry = self.lookup(args[0])
         if entry and entry.kind == "hash":
             return [field + " " + value for field, value in entry.value]
@@ -305,19 +328,40 @@ class Store:
 
     # ---- lists ----
     def _push(self, op, args):
+        """Shared code for LPUSH and RPUSH. Returns the new list length."""
         entry = self.lookup(args[0])
         if entry and entry.kind != "list":
             return ERR + " wrong type"
         self.write([op, args[0], args[1]])
         return str(len(self.index.get(args[0]).value))
 
+    def _pop(self, op, args):
+        """Shared code for LPOP and RPOP. Returns the removed item."""
+        entry = self.lookup(args[0])
+        if not entry or entry.kind != "list" or not entry.value:
+            return NIL
+        item = entry.value[0] if op == "LPOP" else entry.value[-1]
+        self.write([op, args[0]])
+        return item
+
     def cmd_lpush(self, args):
+        """LPUSH key value: add to the front of a list."""
         return self._push("LPUSH", args)
 
     def cmd_rpush(self, args):
+        """RPUSH key value: add to the end of a list."""
         return self._push("RPUSH", args)
 
+    def cmd_lpop(self, args):
+        """LPOP key: remove and return the first item of a list."""
+        return self._pop("LPOP", args)
+
+    def cmd_rpop(self, args):
+        """RPOP key: remove and return the last item of a list."""
+        return self._pop("RPOP", args)
+
     def cmd_lrange(self, args):
+        """LRANGE key start stop: list items (stop is inclusive)."""
         entry = self.lookup(args[0])
         if not entry or entry.kind != "list":
             return []
@@ -327,10 +371,11 @@ class Store:
             start += count
         if stop < 0:
             stop += count
-        return entry.value[max(start, 0) : stop + 1]  # stop is inclusive
+        return entry.value[max(start, 0) : stop + 1]
 
     # ---- counters ----
     def _change(self, key, delta):
+        """Shared code for INCR and DECR. Returns the new value."""
         entry = self.lookup(key)
         if entry and entry.kind != "str":
             return ERR + " wrong type"
@@ -340,13 +385,16 @@ class Store:
         return result
 
     def cmd_incr(self, args):
+        """INCR key: add 1 to a numeric key."""
         return self._change(args[0], 1)
 
     def cmd_decr(self, args):
+        """DECR key: subtract 1 from a numeric key."""
         return self._change(args[0], -1)
 
     # ---- management ----
     def cmd_flushdb(self, args):
+        """FLUSHDB: delete every key."""
         self.write(["FLUSHDB"])
         return OK
 
